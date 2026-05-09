@@ -1,9 +1,24 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
 
+# Secrets
 .env
 .env.local
 
+# Large data — not tracked in git
 data/
-rag_runes.egg-info/
+books/
+
+# Machine-specific
+.mutagen.yml
+mutagen*
+
+# macOS
+.DS_Store
+
+# Claude Code
+CLAUDE.md

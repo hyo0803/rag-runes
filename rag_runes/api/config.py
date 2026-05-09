@@ -98,7 +98,7 @@ class AppConfig:
 
     @property
     def images_dir(self) -> Path:
-        return self.index_dir / "images"
+        return self.index_dir.parent / "images"
 
     @classmethod
     def from_env(cls) -> "AppConfig":

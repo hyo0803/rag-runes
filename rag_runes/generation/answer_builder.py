@@ -86,7 +86,12 @@ class AnswerBuilder:
             return "\n".join(parts).strip()
         return str(content).strip()
 
-    def _llm_answer(self, query: str, hits: list[RetrievalHit]) -> str:
+    def _llm_answer(
+        self,
+        query: str,
+        hits: list[RetrievalHit],
+        history: list[dict] | None = None,
+    ) -> str:
         if not hits:
             raise RuntimeError(
                 "No context hits found for answer generation. "
@@ -97,21 +102,38 @@ class AnswerBuilder:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        prompt = (
-            "Ты ассистент по научному корпусу книг о рунах.\n"
-            "Ответь по контексту ниже.\n"
-            "Требования:\n"
-            "- Пиши по-русски.\n"
-            "- Дай точный ответ в 1-3 абзацах.\n"
-            "- Каждое утверждение ссылай на страницы в формате [p.X-Y].\n"
-            "- Если данных недостаточно, явно это скажи.\n\n"
-            f"Вопрос: {query}\n\n"
-            f"Контекст:\n{context}"
-        )
+        system_turn = {
+            "role": "user",
+            "content": (
+                "Ты ассистент по научному корпусу книг о рунах.\n"
+                "Отвечай по контексту, который будет приложен к каждому вопросу.\n"
+                "Требования:\n"
+                "- Пиши по-русски.\n"
+                "- Дай точный ответ в 1-3 абзацах.\n"
+                "- Каждое утверждение ссылай на страницы в формате [p.X-Y].\n"
+                "- Если данных недостаточно, явно это скажи."
+            ),
+        }
+        system_ack = {"role": "assistant", "content": "Понял. Жду вопрос с контекстом."}
+
+        # Last 3 exchanges (6 turns) from conversation history
+        prior_turns: list[dict] = []
+        for turn in (history or [])[-6:]:
+            role = turn.get("role", "")
+            content = turn.get("content", "")
+            if role in ("user", "assistant") and content:
+                prior_turns.append({"role": role, "content": content})
+
+        current_turn = {
+            "role": "user",
+            "content": f"Вопрос: {query}\n\nКонтекст:\n{context}",
+        }
+
+        messages = [system_turn, system_ack, *prior_turns, current_turn]
         payload = {
             "model": self.model,
             "temperature": 0.1,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
         }
         try:
             response = requests.post(
@@ -143,8 +165,13 @@ class AnswerBuilder:
                 break
         return list(unique.values())
 
-    def build(self, query: str, hits: list[RetrievalHit]) -> AnswerBundle:
-        answer = self._llm_answer(query=query, hits=hits)
+    def build(
+        self,
+        query: str,
+        hits: list[RetrievalHit],
+        history: list[dict] | None = None,
+    ) -> AnswerBundle:
+        answer = self._llm_answer(query=query, hits=hits, history=history)
         return AnswerBundle(
             answer=answer,
             reading_pages=self._reading_pages(hits=hits),

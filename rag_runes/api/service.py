@@ -14,8 +14,9 @@ from rag_runes.ingest.pdf_ingestor import PdfBookIngestor
 from rag_runes.ingest.semantic_segmenter import build_segmenter
 from rag_runes.ingest.tree_builder import TreeBuilder
 from rag_runes.ocr.glm_ocr import build_ocr_client
-from rag_runes.retrieval.reranker import create_reranker
+from rag_runes.retrieval.reranker import Reranker, create_reranker
 from rag_runes.retrieval.tree_search import TreeSearcher
+from rag_runes.text_utils import slugify
 
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -41,6 +42,15 @@ class RagPipelineService:
         self._lock = threading.RLock()
         self._index: HybridTreeIndex | None = None
         self._errors: list[str] = []
+        self._reranker_cache: dict[str, Reranker] = {}
+        self._progress: dict[str, Any] = {
+            "stage": "idle",
+            "filename": "",
+            "current_page": 0,
+            "total_pages": 0,
+            "current_section": 0,
+            "total_sections": 0,
+        }
 
         self.embedder = self._safe_init(
             "embedder",
@@ -98,6 +108,14 @@ class RagPipelineService:
         except Exception as exc:  # noqa: BLE001
             self._errors.append(f"{component}: {exc}")
             return None
+
+    def _get_reranker(self, reranker_name: str | None) -> Reranker:
+        name = (reranker_name or "").strip()
+        if not name:
+            return self.default_reranker
+        if name not in self._reranker_cache:
+            self._reranker_cache[name] = create_reranker(name)
+        return self._reranker_cache[name]
 
     def _require_ingest_ready(self) -> None:
         if self.ingestor is None or self.tree_builder is None or self.embedder is None:
@@ -168,34 +186,47 @@ class RagPipelineService:
         self._index = index
         return index
 
-    def ingest_upload(self, filename: str, content: bytes) -> dict[str, Any]:
-        if not content:
-            raise ValueError("Uploaded file is empty")
-        self._require_ingest_ready()
+    def _existing_book_ids(self) -> set[str]:
+        if self._index is None:
+            return set()
+        return {n.book_id for n in self._index.nodes}
 
-        safe_filename = sanitize_filename(filename)
-        destination = self.config.books_dir / safe_filename
-        destination.write_bytes(content)
+    def ingest_status(self) -> dict[str, Any]:
+        return dict(self._progress)
 
-        with self._lock:
-            artifact = self.ingestor.ingest(
-                pdf_path=destination,
-                image_out_dir=self.config.images_dir,
-            )
-            new_nodes = self.tree_builder.build(artifact)
+    def _ingest_pdf(self, destination: Path, filename: str = "") -> tuple:
+        self._progress = {
+            "stage": "ocr",
+            "filename": filename or destination.name,
+            "current_page": 0,
+            "total_pages": 0,
+            "current_section": 0,
+            "total_sections": 0,
+        }
 
-            old_nodes = self._index.nodes if self._index is not None else []
-            merged_nodes = [node for node in old_nodes if node.book_id != artifact.book_id]
-            merged_nodes.extend(new_nodes)
+        def _on_page(current: int, total: int) -> None:
+            self._progress["current_page"] = current
+            self._progress["total_pages"] = total
 
-            index = HybridTreeIndex.build(
-                nodes=merged_nodes,
-                embedder=self.embedder,
-                embedder_name=self.config.embedder_name,
-            )
-            index.save(self.config.index_dir)
-            self._index = index
+        artifact = self.ingestor.ingest(
+            pdf_path=destination,
+            image_out_dir=self.config.images_dir,
+            progress_callback=_on_page,
+        )
 
+        self._progress["stage"] = "building"
+        self._progress["current_section"] = 0
+        # Pre-compute total so the bar is visible from the very first poll
+        self._progress["total_sections"] = self.tree_builder._count_sections(artifact)
+
+        def _on_section(current: int, total: int) -> None:
+            self._progress["current_section"] = current
+            self._progress["total_sections"] = total
+
+        new_nodes = self.tree_builder.build(artifact, progress_callback=_on_section)
+        return artifact, new_nodes
+
+    def _index_result(self, artifact: Any, new_nodes: list, safe_filename: str) -> dict[str, Any]:
         return {
             "status": "ok",
             "book_id": artifact.book_id,
@@ -207,12 +238,149 @@ class RagPipelineService:
             "indexable_nodes": len(self._index.node_ids) if self._index else 0,
         }
 
+    def ingest_upload(self, filename: str, content: bytes, force: bool = False) -> dict[str, Any]:
+        if not content:
+            raise ValueError("Uploaded file is empty")
+        self._require_ingest_ready()
+
+        safe_filename = sanitize_filename(filename)
+
+        if not force:
+            book_id_candidate = slugify(Path(safe_filename).stem)
+            if book_id_candidate in self._existing_book_ids():
+                index = self._index
+                return {
+                    "status": "skipped",
+                    "book_id": book_id_candidate,
+                    "filename": safe_filename,
+                    "pages": 0,
+                    "images": 0,
+                    "book_nodes": sum(1 for n in index.nodes if n.book_id == book_id_candidate) if index else 0,
+                    "total_nodes": len(index.nodes) if index else 0,
+                    "indexable_nodes": len(index.node_ids) if index else 0,
+                    "reason": "already indexed — use force=true to re-index",
+                }
+
+        destination = self.config.books_dir / safe_filename
+        destination.write_bytes(content)
+
+        with self._lock:
+            artifact, new_nodes = self._ingest_pdf(destination, filename=safe_filename)
+            is_replacement = artifact.book_id in self._existing_book_ids()
+
+            self._progress["stage"] = "embedding"
+            if self._index is None:
+                self._index = HybridTreeIndex.build(
+                    nodes=new_nodes,
+                    embedder=self.embedder,
+                    embedder_name=self.config.embedder_name,
+                )
+            elif is_replacement:
+                # Re-upload of existing book: full rebuild to remove old vectors
+                merged = [n for n in self._index.nodes if n.book_id != artifact.book_id]
+                merged.extend(new_nodes)
+                self._index = HybridTreeIndex.build(
+                    nodes=merged,
+                    embedder=self.embedder,
+                    embedder_name=self.config.embedder_name,
+                )
+            else:
+                # New book: embed only new nodes, keep existing vectors untouched
+                self._index.add_nodes(new_nodes)
+
+            self._progress["stage"] = "saving"
+            self._index.save(self.config.index_dir)
+            self._progress["stage"] = "idle"
+
+        return self._index_result(artifact, new_nodes, safe_filename)
+
+    def ingest_batch(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+        """Ingest multiple PDFs and update the index once at the end.
+
+        Skips within-batch duplicates (same book_id). Errors on individual files
+        are caught and reported per-file; the rest of the batch still completes.
+        """
+        self._require_ingest_ready()
+
+        per_file: list[dict[str, Any] | None] = []
+        to_process: list[tuple] = []
+        seen_in_batch: set[str] = set()
+
+        # Phase 1: PDF ingestion (OCR + tree building) — outside the index lock
+        for filename, content in files:
+            safe_filename = sanitize_filename(filename)
+            if not content:
+                per_file.append({"status": "error", "filename": safe_filename,
+                                  "error": "Empty file"})
+                continue
+            try:
+                destination = self.config.books_dir / safe_filename
+                destination.write_bytes(content)
+                artifact, new_nodes = self._ingest_pdf(destination, filename=safe_filename)
+
+                if artifact.book_id in seen_in_batch:
+                    per_file.append({"status": "skipped", "book_id": artifact.book_id,
+                                     "filename": safe_filename,
+                                     "reason": "duplicate in this batch"})
+                    continue
+
+                seen_in_batch.add(artifact.book_id)
+                to_process.append((artifact, new_nodes, safe_filename))
+                per_file.append(None)  # placeholder — filled after index update
+            except Exception as exc:  # noqa: BLE001
+                per_file.append({"status": "error", "filename": safe_filename,
+                                  "error": str(exc)})
+
+        if not to_process:
+            return [r for r in per_file if r is not None]
+
+        # Phase 2: update the index once for all successfully processed books
+        with self._lock:
+            existing_ids = self._existing_book_ids()
+            replacements = {a.book_id for a, _, _ in to_process if a.book_id in existing_ids}
+            all_new_nodes = [n for _, nodes, _ in to_process for n in nodes]
+
+            self._progress["stage"] = "embedding"
+            self._progress["filename"] = f"{len(to_process)} files"
+            if self._index is None:
+                self._index = HybridTreeIndex.build(
+                    nodes=all_new_nodes,
+                    embedder=self.embedder,
+                    embedder_name=self.config.embedder_name,
+                )
+            elif replacements:
+                # At least one replacement: full rebuild to cleanly remove old vectors
+                batch_ids = {a.book_id for a, _, _ in to_process}
+                surviving = [n for n in self._index.nodes if n.book_id not in batch_ids]
+                self._index = HybridTreeIndex.build(
+                    nodes=surviving + all_new_nodes,
+                    embedder=self.embedder,
+                    embedder_name=self.config.embedder_name,
+                )
+            else:
+                # All new books: single encode pass for all nodes across all books
+                self._index.add_nodes(all_new_nodes)
+
+            self._progress["stage"] = "saving"
+            self._index.save(self.config.index_dir)
+            self._progress["stage"] = "idle"
+
+            # Fill placeholders
+            proc_iter = iter(to_process)
+            for i, entry in enumerate(per_file):
+                if entry is None:
+                    artifact, new_nodes, safe_filename = next(proc_iter)
+                    per_file[i] = self._index_result(artifact, new_nodes, safe_filename)
+
+        return [r for r in per_file if r is not None]
+
     def query(
         self,
         question: str,
         top_k: int,
         branch_factor: int,
         reranker_name: str | None = None,
+        history: list[dict] | None = None,
     ) -> dict[str, Any]:
         if not question.strip():
             raise ValueError("Question is empty")
@@ -230,14 +398,10 @@ class RagPipelineService:
             branch_factor=branch_factor,
         )
 
-        reranker = (
-            create_reranker(reranker_name)
-            if reranker_name and reranker_name.strip()
-            else self.default_reranker
-        )
+        reranker = self._get_reranker(reranker_name)
         reranked = reranker.rerank(question, hits)
 
-        bundle = self.answer_builder.build(question, reranked)
+        bundle = self.answer_builder.build(question, reranked, history=history)
         payload = bundle.to_dict()
         payload["params"] = {
             "top_k": top_k,

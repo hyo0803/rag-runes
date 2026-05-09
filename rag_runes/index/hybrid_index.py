@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,6 +62,13 @@ class HybridTreeIndex:
             if node.parent_id:
                 self.children.setdefault(node.parent_id, []).append(node.node_id)
 
+        self.book_node_ids: list[str] = [
+            node.node_id for node in nodes if node.level == "book"
+        ]
+        self.leaf_node_ids: list[str] = [
+            node.node_id for node in nodes if node.level in {"chunk", "image"}
+        ]
+
     @classmethod
     def build(
         cls,
@@ -85,17 +93,22 @@ class HybridTreeIndex:
 
     def save(self, out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        with (out_dir / "nodes.jsonl").open("w", encoding="utf-8") as stream:
+        tmp_dir = out_dir.with_name(out_dir.name + ".tmp")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True)
+
+        with (tmp_dir / "nodes.jsonl").open("w", encoding="utf-8") as stream:
             for node in self.nodes:
                 stream.write(json.dumps(node.to_dict(), ensure_ascii=False) + "\n")
 
-        with (out_dir / "node_ids.json").open("w", encoding="utf-8") as stream:
+        with (tmp_dir / "node_ids.json").open("w", encoding="utf-8") as stream:
             json.dump(self.node_ids, stream, ensure_ascii=False, indent=2)
 
-        with (out_dir / "bm25_tokens.json").open("w", encoding="utf-8") as stream:
+        with (tmp_dir / "bm25_tokens.json").open("w", encoding="utf-8") as stream:
             json.dump(self.bm25_tokens, stream, ensure_ascii=False)
 
-        with (out_dir / "meta.json").open("w", encoding="utf-8") as stream:
+        with (tmp_dir / "meta.json").open("w", encoding="utf-8") as stream:
             json.dump(
                 {
                     "embedder_name": self.embedder_name,
@@ -108,7 +121,63 @@ class HybridTreeIndex:
                 indent=2,
             )
 
-        np.save(out_dir / "vectors.npy", self.vectors)
+        np.save(tmp_dir / "vectors.npy", self.vectors)
+
+        # Atomic swap: rename current → .old, then .tmp → current
+        old_dir = out_dir.with_name(out_dir.name + ".old")
+        if old_dir.exists():
+            shutil.rmtree(old_dir)
+        if out_dir.exists():
+            out_dir.rename(old_dir)
+        tmp_dir.rename(out_dir)
+        if old_dir.exists():
+            shutil.rmtree(old_dir)
+
+    def add_nodes(self, new_nodes: list[DocNode]) -> None:
+        """Incrementally index new nodes without re-embedding existing ones.
+
+        Use for adding new books. Re-uploads of existing books require a full
+        rebuild via build() because vector rows cannot be selectively removed.
+        """
+        indexable_levels = {"chapter", "section", "chunk", "image"}
+        new_indexable = [n for n in new_nodes if n.level in indexable_levels]
+
+        # Update full node list and all O(1) lookup structures
+        self.nodes.extend(new_nodes)
+        for node in new_nodes:
+            self.node_by_id[node.node_id] = node
+            if node.parent_id:
+                self.children.setdefault(node.parent_id, []).append(node.node_id)
+        self.book_node_ids.extend(
+            n.node_id for n in new_nodes if n.level == "book"
+        )
+        self.leaf_node_ids.extend(
+            n.node_id for n in new_nodes if n.level in {"chunk", "image"}
+        )
+
+        if not new_indexable:
+            return
+
+        # Embed only new indexable nodes
+        new_texts = [_index_text(n) for n in new_indexable]
+        new_vectors = np.asarray(self.embedder.encode(new_texts), dtype=np.float32)
+        new_tokens = [tokenize(t) for t in new_texts]
+        new_ids = [n.node_id for n in new_indexable]
+
+        # Extend vector matrix
+        start_pos = len(self.node_ids)
+        self.node_ids.extend(new_ids)
+        for offset, node_id in enumerate(new_ids):
+            self.id_to_pos[node_id] = start_pos + offset
+        self.vectors = (
+            new_vectors
+            if self.vectors.shape[0] == 0
+            else np.vstack([self.vectors, new_vectors])
+        )
+
+        # Refit BM25 on the full updated corpus (IDF must account for all documents)
+        self.bm25_tokens.extend(new_tokens)
+        self.bm25 = BM25Okapi(self.bm25_tokens)
 
     @classmethod
     def load(
@@ -164,6 +233,7 @@ class HybridTreeIndex:
         sparse_weight: float = 0.35,
         rune_weight: float = 0.12,
         quality_weight: float = 0.65,
+        query_vector: np.ndarray | None = None,
     ) -> list[SearchHit]:
         if not self.node_ids:
             return []
@@ -177,7 +247,8 @@ class HybridTreeIndex:
             if positions.size == 0:
                 return []
 
-        query_vector = self.embedder.encode([query])[0]
+        if query_vector is None:
+            query_vector = self.embedder.encode([query])[0]
         dense_raw = np.dot(self.vectors[positions], query_vector)
 
         if self.bm25 is not None:

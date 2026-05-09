@@ -37,6 +37,9 @@ class LLMSemanticSegmenter(SemanticSegmenter):
     api_key: str | None = None
     timeout_s: int = 180
     max_input_chars: int = 16000
+    # Sections shorter than this skip the LLM and use simple sentence splitting.
+    # Keeps LLM calls only for genuinely long, multi-topic sections.
+    simple_split_max_chars: int = 3600
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -216,6 +219,13 @@ class LLMSemanticSegmenter(SemanticSegmenter):
             return []
         if len(cleaned) < int(max_chars * 1.2):
             return [normalize_whitespace(cleaned)]
+        if len(cleaned) < self.simple_split_max_chars:
+            # Medium section: simple sentence-based splitting, no LLM call needed
+            return self._bounded(
+                split_text(cleaned, max_chars=max_chars, overlap=overlap),
+                max_chars=max_chars,
+                overlap=overlap,
+            )
 
         clipped = cleaned[: self.max_input_chars]
         base_payload = {
@@ -271,10 +281,12 @@ class LLMSemanticSegmenter(SemanticSegmenter):
             except Exception:  # noqa: BLE001
                 pass
 
-        sample = responses[-1][:300] if responses else "<empty>"
-        raise RuntimeError(
-            "LLM segmenter returned invalid format after retries. "
-            f"Expected JSON with chunks. Last sample: {sample}"
+        # LLM failed after all retries (likely truncated JSON due to token limit).
+        # Fall back to simple character-based splitting so the ingest can continue.
+        return self._bounded(
+            split_text(cleaned, max_chars=max_chars, overlap=overlap),
+            max_chars=max_chars,
+            overlap=overlap,
         )
 
 

@@ -77,15 +77,18 @@ class TreeSearcher:
         top_k: int = 8,
         branch_factor: int = 4,
     ) -> list[RetrievalHit]:
-        book_ids = [node.node_id for node in self.index.nodes if node.level == "book"]
+        book_ids = self.index.book_node_ids
         if not book_ids:
             return []
+
+        query_vector = self.index.embedder.encode([query])[0]
 
         chapter_candidates = self._children_of_levels(book_ids, {"chapter"})
         ranked_chapters = self.index.hybrid_rank(
             query=query,
             candidate_ids=chapter_candidates,
             top_k=max(1, branch_factor),
+            query_vector=query_vector,
         )
         chapter_ids = [hit.node_id for hit in ranked_chapters]
 
@@ -103,21 +106,19 @@ class TreeSearcher:
             query=query,
             candidate_ids=section_candidates,
             top_k=max(top_k * 2, branch_factor),
+            query_vector=query_vector,
         )
         section_ids = [hit.node_id for hit in ranked_sections]
 
         leaf_candidates = self._children_of_levels(section_ids, {"chunk", "image"})
         if not leaf_candidates:
-            leaf_candidates = [
-                node.node_id
-                for node in self.index.nodes
-                if node.level in {"chunk", "image"}
-            ]
+            leaf_candidates = self.index.leaf_node_ids
 
         ranked_leafs = self.index.hybrid_rank(
             query=query,
             candidate_ids=leaf_candidates,
             top_k=max(top_k * 3, top_k),
+            query_vector=query_vector,
         )
 
         selected_ids: set[str] = set()
@@ -163,15 +164,11 @@ class TreeSearcher:
                     break
 
         if len(selected) < top_k:
-            global_leafs = [
-                node.node_id
-                for node in self.index.nodes
-                if node.level in {"chunk", "image"}
-            ]
             expanded_ranked = self.index.hybrid_rank(
                 query=query,
-                candidate_ids=global_leafs,
+                candidate_ids=self.index.leaf_node_ids,
                 top_k=max(top_k * 4, top_k),
+                query_vector=query_vector,
             )
             for hit in expanded_ranked:
                 if hit.node_id in selected_ids:
